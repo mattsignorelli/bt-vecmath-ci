@@ -1,0 +1,1 @@
+{"runner": ["ubuntu-24.04-arm"], "julia": ["1"], "timeout": 60}
