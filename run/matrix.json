@@ -1,0 +1,1 @@
+{"runner": ["ubuntu-latest"], "julia": ["lts"], "timeout": 240}
