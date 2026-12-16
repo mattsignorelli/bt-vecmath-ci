@@ -1,0 +1,483 @@
+diff --git a/agents/kernels.md b/agents/kernels.md
+index d7506f2..2a24049 100644
+--- a/agents/kernels.md
++++ b/agents/kernels.md
+@@ -187,6 +187,15 @@ Forms (file: function; why; how a change shows):
+   34 of 52 element kinds x spin raised a MethodError with lanes. Methods of these Base functions
+   for `SIMD.Vec{N,Float16}` (lane by lane) were rejected: type piracy for a type without physics
+   use (eps 9.8e-4 per element; c, and γ0² of electrons above ~130 MeV, overflow Float16).
++- Float32 range (Dec 16 2026, `radiation.jl`): no large powers of masses or energies in eV
++  (maximum 3.4e38). mc2^7 and E_ref^5 of the fluctuations overflowed (electrons 9.1e39; NaN, every
++  particle lost); in the damping coeff·q²/mc2^4 was subnormal for protons (1.2e-45: 13% off on
++  the CPU, 0 on backends that flush subnormals, e.g. Metal) and 0 for Pb82+, E_ref^3 overflowed
++  above 7 TeV. Single precision now uses γ0 = E_ref/mc2 (γ0^3, q²/mc2, q²/mc2²; γ0^5 is not
++  grouped: alone it overflows for electrons above 26 TeV); Float64 (and TPS) keep main's
++  expressions. The γ0 form in Float64 would differ by ~1.5 ulp on average (max 11) in sigma2 and
++  ~1 ulp (max 7) in K (an exact emulation of the operation order over 10^5 energies, fields and
++  species).
+ - Float32 accuracy (Dec 14 2026): no difference of two L-sized or angle-sized terms in a kernel
+   (each loses eps·L, eps·angle): write the difference in closed form. The exact bend's z subtracted
+   rel_p·Lp/pt and L·rel_p/b0E (1.8e-6 m per bend in Float32, 679 bends per ESR turn); now Lp − L and
+@@ -639,6 +648,13 @@ Forms (file: function; why; how a change shows):
+     Test: no `Float64` in the chain types of a Float32 Bunch. Open: a SaganCavity without
+     multipoles fails on Metal (an empty `SVector` becomes `SVector{0,Union{}}` through Adapt);
+     whether SaganCavity's own `universal!` shifts an off-reference Bunch is not checked.
++- SaganCavity radiation fluctuations (Dec 16 2026): with multipoles they never ran (MethodError:
++  `multipole_kick_with_rad!` called `stochastic_radiation!` without `s` and `backend`). The
++  builder now passes, in place of `Val{rad_fluctuations}`, the backend of the random numbers or
++  `nothing` (none for TPS/Dual coordinates, as `photon_params` elsewhere). Test: the pz variance
++  against the textbook quantum excitation (4 cells, n_cells = 0, L_active = 0, Float32, spin, a
++  positron Bunch), also accelerating: each cell kicks at its own reference, rescaled by P_k/P1 to
++  the exit (without the rescaling the expectation is 17.5% high).
+ - Decided against: the per-particle ramp's shift kernels reading the bunch reference and 
+   `beta_gamma_exit` from the `RefState` (a new field); the `PreParameter` arguments already prepare 
+   it fully. `ramp_update_each_particle` stays `false` by default (prepared per-particle ramp 1.7 vs 
+diff --git a/ext/BeamTrackingBeamlinesExt/sagancavity_bl.jl b/ext/BeamTrackingBeamlinesExt/sagancavity_bl.jl
+index 7693f39..ea8912c 100644
+--- a/ext/BeamTrackingBeamlinesExt/sagancavity_bl.jl
++++ b/ext/BeamTrackingBeamlinesExt/sagancavity_bl.jl
+@@ -225,27 +225,31 @@ end
+   L_active <= L * (1 + eps(L)) || error("Cavity $ele_name, cannot have L_active ($L_active) greater than L ($L)." )
+   t_ref = 0    # bunch.t_ref ## Relative time tracking assumed for now.
+   a = gyromagnetic_anomaly(species)
++  # The backend of the random numbers of the radiation fluctuations, or nothing without them (as
++  # photon_params of the other methods: none for TPS or Dual coordinates)
++  fluctuations = isprimitivetype(eltype(bunch.coords.v)) && ele.universalparams.rad_fluctuations
++  rad_fluct_backend = fluctuations ? get_backend(bunch.coords.v) : nothing
+ 
+   #
+ 
+   if L == 0
+     if isnothing(bmultipoleP)
+       return push(kc, make_kernel_call(BeamTracking.sagan_cavity_zero_L!,
+-                   (Val{ele.universalparams.rad_damping}(), Val{ele.universalparams.rad_fluctuations}(), mass, q, P0c, dE_ref,
++                   (Val{ele.universalparams.rad_damping}(), rad_fluct_backend, mass, q, P0c, dE_ref,
+                    t_ref, Val{false}(), SA{Int32}[], SA{Int32}[], SA{Int32}[], a, q*rfP.voltage, rf_omega, t_phi0, design_params)))
+     else
+       m_order = bmultipoleP.order
+       KnL, KsL = get_integrated_strengths(bmultipoleP, L, p0q, ele.ref.field_scale)
+       has_mult = (length(m_order) > 0)
+       return push(kc, make_kernel_call(BeamTracking.sagan_cavity_zero_L!, 
+-                   (Val{ele.universalparams.rad_damping}(), Val{ele.universalparams.rad_fluctuations}(), mass, q, P0c, dE_ref,
++                   (Val{ele.universalparams.rad_damping}(), rad_fluct_backend, mass, q, P0c, dE_ref,
+                    t_ref, Val{has_mult}(), m_order, KnL.*p0q, KsL.*p0q, a, q*rfP.voltage, rf_omega, t_phi0, design_params)))
+     end
+ 
+   elseif L_active == 0
+     if isnothing(bmultipoleP)
+       return push(kc, make_kernel_call(BeamTracking.sagan_cavity_zero_L_active!,
+-                   (Val{ele.universalparams.rad_damping}(), Val{ele.universalparams.rad_fluctuations}(), mass, q, P0c, dE_ref,
++                   (Val{ele.universalparams.rad_damping}(), rad_fluct_backend, mass, q, P0c, dE_ref,
+                    t_ref, Val{false}(), Val{false}(), SA{Int32}[], SA{Int32}[], SA{Int32}[], a, q*rfP.voltage, rf_omega, t_phi0, L, design_params)))
+     else
+       m_order = bmultipoleP.order
+@@ -253,14 +257,14 @@ end
+       has_mult = (length(m_order) > 0)
+       has_sol = (has_mult && m_order[1] == 0)
+       return push(kc, make_kernel_call(BeamTracking.sagan_cavity_zero_L_active!, 
+-                   (Val{ele.universalparams.rad_damping}(), Val{ele.universalparams.rad_fluctuations}(), mass, q, P0c, dE_ref,
++                   (Val{ele.universalparams.rad_damping}(), rad_fluct_backend, mass, q, P0c, dE_ref,
+                    t_ref, Val{has_mult}(), Val{has_sol}(), m_order, Kn.*p0q, Ks.*p0q, a, q*rfP.voltage, rf_omega, t_phi0, L, design_params)))
+     end
+ 
+   else
+     if isnothing(bmultipoleP)
+       return push(kc, make_kernel_call(BeamTracking.sagan_cavity_thick!, 
+-                (Val{ele.universalparams.rad_damping}(), Val{ele.universalparams.rad_fluctuations}(), Val{rfP.traveling_wave}(), 
++                (Val{ele.universalparams.rad_damping}(), rad_fluct_backend, Val{rfP.traveling_wave}(),
+                 mass, q, P0c, dE_ref, t_ref, n_cells, Val{false}(), Val{false}(), SA{Int32}[], SA{Int32}[], SA{Int32}[], 
+                 a, q*rfP.voltage/L_active, rf_omega, t_phi0, L_active, L, design_params)))
+     else
+@@ -269,7 +273,7 @@ end
+       has_mult = (length(m_order) > 0)
+       has_sol = (has_mult && m_order[1] == 0)
+       return push(kc, make_kernel_call(BeamTracking.sagan_cavity_thick!, 
+-                (Val{ele.universalparams.rad_damping}(), Val{ele.universalparams.rad_fluctuations}(), Val{rfP.traveling_wave}(), 
++                (Val{ele.universalparams.rad_damping}(), rad_fluct_backend, Val{rfP.traveling_wave}(),
+                 mass, q, P0c, dE_ref, t_ref, n_cells, Val{has_mult}(), Val{has_sol}(), m_order, Kn.*p0q, Ks.*p0q, a,
+                 q*rfP.voltage/L_active, rf_omega, t_phi0, L_active, L, design_params)))
+     end
+diff --git a/src/kernels/radiation.jl b/src/kernels/radiation.jl
+index 26f82f9..ca807b6 100644
+--- a/src/kernels/radiation.jl
++++ b/src/kernels/radiation.jl
+@@ -97,6 +97,15 @@ is in the horizontal plane.
+   coeff = 1/(4*pi*EPS_0) * 2/3
+   if T == Float16 || T == Float32
+     coeff = T(coeff)
++    # In Float32 mc2^4 and E_ref^3 leave the range (protons: coeff*q^2/mc2^4 = 1.2e-45 is
++    # subnormal, 13% off on the CPU and 0 where subnormals are flushed; E_ref^3 overflows above
++    # 7 TeV), the reference gamma^3 does not (Float16: neither fits)
++    K_def = quote
++      gamma0 = E_ref/mc2
++      K = -pl * $coeff * (q*q)/mc2 * (gamma0*gamma0*gamma0) * field_2 * L
++    end
++  else
++    K_def = :(K = -pl * $coeff * (q*q)/(mc2*mc2*mc2*mc2) * (E_ref*E_ref*E_ref) * field_2 * L)
+   end
+   return quote
+     @inbounds begin @FastGTPSA begin
+@@ -119,7 +128,7 @@ is in the horizontal plane.
+       field = radiation_field(e_vec, b_vec, beta)
+       field_2 = field[1]*field[1] + field[2]*field[2] + field[3]*field[3]
+ 
+-      K = -pl * $coeff * (q*q)/(mc2*mc2*mc2*mc2) * (E_ref*E_ref*E_ref) * field_2 * L
++      $K_def
+       new_pz = (v[i,PZI] + rel_p*K)/(1 - rel_p*K)
+       v[i,PZI] = vifelse(alive, new_pz, v[i,PZI])
+ 
+@@ -173,6 +182,20 @@ is in the horizontal plane.
+   if T == Float16 || T == Float32
+     coeff = T(coeff)
+     coeff2 = T(coeff2)
++    # In Float32 mc2^7 and E_ref^5 overflow (electrons: 9.1e39, and 1.9e51 at 18 GeV, above the
++    # maximum 3.4e38; sigma2 = 0*Inf = NaN), the reference gamma does not (Float16: neither fits).
++    # gamma0^5 is not grouped: alone it would overflow for electrons above 26 TeV
++    sigma2_def = quote
++      gamma0 = E_ref/mc2
++      sigma2 = dt_ds * $coeff * q2/(mc2*mc2) * gamma0*gamma0*gamma0*gamma0*gamma0 * rel_p4 *
++               field_3 * L
++    end
++  else
++    sigma2_def = quote
++      mc27 = mc2*mc2*mc2*mc2*mc2*mc2*mc2
++      E_ref5 = E_ref*E_ref*E_ref*E_ref*E_ref
++      sigma2 = dt_ds * $coeff * q2/mc27 * E_ref5 * rel_p4 * field_3 * L
++    end
+   end
+   return quote
+     @inbounds begin
+@@ -210,12 +233,10 @@ is in the horizontal plane.
+ 
+       dt_ds = h*rel_p/pl
+ 
+-      mc27 = mc2*mc2*mc2*mc2*mc2*mc2*mc2
+-      E_ref5 = E_ref*E_ref*E_ref*E_ref*E_ref
+       rel_p4 = rel_p*rel_p*rel_p*rel_p
+       q2 = q*q
+ 
+-      sigma2 = dt_ds * $coeff * q2/mc27 * E_ref5 * rel_p4 * field_3 * L
++      $sigma2_def
+       sigma2_1 = one(sigma2)
+       sigma = sqrt(vifelse(alive, sigma2, sigma2_1)) 
+ 
+diff --git a/src/kernels/sagan_cavity.jl b/src/kernels/sagan_cavity.jl
+index 89df461..b07cd29 100644
+--- a/src/kernels/sagan_cavity.jl
++++ b/src/kernels/sagan_cavity.jl
+@@ -2,7 +2,7 @@
+ # Here both L_active and L are zero
+ 
+ function sagan_cavity_zero_L!(i, coords::Coords, 
+-                                      val_rad_damping_on, val_rad_fluctuations_on,
++                                      val_rad_damping_on, rad_fluct_backend,
+                                       mass, q, P0c, dE_ref, t_ref, 
+                                       ::Val{has_mult}, m_order, BnL, BsL, 
+                                       a, q_voltage, rf_omega, t_phi0, design_params=nothing) where {has_mult}
+@@ -33,13 +33,13 @@ end
+ # Here L_active is zero and L is nonzero. Note: The case L_active > L is not allowed.
+ 
+ @makekernel fastgtpsa=true function sagan_cavity_zero_L_active!(i, coords::Coords, 
+-                        val_rad_damping_on, val_rad_fluctuations_on,
++                        val_rad_damping_on, rad_fluct_backend,
+                         mass, q, P0c, dE_ref, t_ref, 
+                         val_has_mult, val_has_sol, m_order, Bn, Bs, a, q_voltage, rf_omega, t_phi0, L, design_params=nothing)
+ 
+   # Outside Drift
+   f = q * c_light(eltype(coords.v)) / P0c    # q_over_p_ref
+-  sagan_cavity_outside_drift!(i, coords, val_rad_damping_on, val_rad_fluctuations_on,
++  sagan_cavity_outside_drift!(i, coords, val_rad_damping_on, rad_fluct_backend,
+                     val_has_mult, val_has_sol, m_order, Bn .* f, Bs .* f, q, a, mass, P0c, L/2)
+ 
+   # For a Bunch species other than the reference species, the RF phase is relative to the design 
+@@ -59,7 +59,7 @@ end
+ 
+   # Outside Drift
+   f = q * c_light(eltype(coords.v)) / P0c    # q_over_p_ref
+-  sagan_cavity_outside_drift!(i, coords, val_rad_damping_on, val_rad_fluctuations_on,
++  sagan_cavity_outside_drift!(i, coords, val_rad_damping_on, rad_fluct_backend,
+                     val_has_mult, val_has_sol, m_order, Bn .* f, Bs .* f, q, a, mass, P0c, L/2)
+ end
+ 
+@@ -67,14 +67,14 @@ end
+ # Here both L_active and L are non-zero
+ 
+ @makekernel fastgtpsa=true function sagan_cavity_thick!(i, coords::Coords, 
+-              val_rad_damping_on, val_rad_fluctuations_on, val_traveling_wave, 
++              val_rad_damping_on, rad_fluct_backend, val_traveling_wave,
+               mass, q, P0c, dE_ref, t_ref, n_cells, 
+               val_has_mult, val_has_sol, m_order, Bn, Bs, 
+               a, q_gradient, rf_omega, t_phi0, L_active, L, design_params=nothing)
+ 
+   # Outside Drift
+   q_over_p_ref = q * c_light(eltype(coords.v)) / P0c
+-  sagan_cavity_outside_drift!(i, coords, val_rad_damping_on, val_rad_fluctuations_on,
++  sagan_cavity_outside_drift!(i, coords, val_rad_damping_on, rad_fluct_backend,
+           val_has_mult, val_has_sol, m_order, Bn .* q_over_p_ref, Bs .* q_over_p_ref, 
+           q, a, mass, P0c, (L-L_active)/2)
+ 
+@@ -93,7 +93,7 @@ end
+   # n_cells == 0 => single kick in center
+ 
+   if n_cells == 0
+-    sagan_cavity_inside_drift!(i, coords, val_rad_damping_on, val_rad_fluctuations_on, val_traveling_wave,
++    sagan_cavity_inside_drift!(i, coords, val_rad_damping_on, rad_fluct_backend, val_traveling_wave,
+               val_has_mult, val_has_sol, m_order, Bn .* q_over_p_ref, Bs .* q_over_p_ref, 
+               q, q_gradient, a, mass, P0c, L_active/2)
+     if !isnothing(design_params)
+@@ -105,7 +105,7 @@ end
+     P0c += dP0c
+     q_over_p_ref = q * c_light(eltype(coords.v)) / P0c
+ 
+-    sagan_cavity_inside_drift!(i, coords, val_rad_damping_on, val_rad_fluctuations_on, val_traveling_wave,
++    sagan_cavity_inside_drift!(i, coords, val_rad_damping_on, rad_fluct_backend, val_traveling_wave,
+                 val_has_mult, val_has_sol, m_order, Bn .* q_over_p_ref, Bs .* q_over_p_ref, 
+                 q, q_gradient, a, mass, P0c, L_active/2)
+     if !isnothing(design_params)
+@@ -131,7 +131,7 @@ end
+ 
+       # Drift
+       if i_step == n_cells; break; end
+-      sagan_cavity_inside_drift!(i, coords, val_rad_damping_on, val_rad_fluctuations_on, val_traveling_wave,
++      sagan_cavity_inside_drift!(i, coords, val_rad_damping_on, rad_fluct_backend, val_traveling_wave,
+            val_has_mult, val_has_sol, m_order, Bn .* q_over_p_ref, Bs .* q_over_p_ref, 
+            q, q_gradient, a, mass, P0c, L_active/n_cells)
+       if !isnothing(design_params)
+@@ -144,7 +144,7 @@ end
+   sagan_cavity_fringe!(i, coords, a, q_gradient, rf_omega, t_phi0, t_ref, mass, P0c, -1)
+ 
+   # Outside Drift
+-  sagan_cavity_outside_drift!(i, coords, val_rad_damping_on, val_rad_fluctuations_on,
++  sagan_cavity_outside_drift!(i, coords, val_rad_damping_on, rad_fluct_backend,
+               val_has_mult, val_has_sol, m_order, Bn .* q_over_p_ref, Bs .* q_over_p_ref, 
+               q, a, mass, P0c, (L-L_active)/2)
+ end
+@@ -153,7 +153,7 @@ end
+ # The "inside" drift is the same as the "outside" drift with the addition of the pondermotive kick.
+ 
+ function sagan_cavity_inside_drift!(i, coords::Coords, 
+-                        val_rad_damping_on, val_rad_fluctuations_on, ::Val{traveling_wave}, 
++                        val_rad_damping_on, rad_fluct_backend, ::Val{traveling_wave},
+                         val_has_mult, val_has_sol, m_order, Kn, Ks, 
+                         q, q_gradient, a, mass, P0c, L) where {traveling_wave}
+   # 1/2 pondermotive kick
+@@ -162,7 +162,7 @@ function sagan_cavity_inside_drift!(i, coords::Coords,
+   end
+ 
+   # Drift
+-  sagan_cavity_outside_drift!(i, coords, val_rad_damping_on, val_rad_fluctuations_on, 
++  sagan_cavity_outside_drift!(i, coords, val_rad_damping_on, rad_fluct_backend,
+                                     val_has_mult, val_has_sol, m_order, Kn, Ks, q, a, mass, P0c, L)
+ 
+   # 1/2 pondermotive kick
+@@ -176,7 +176,7 @@ end
+ # The "outside" drift does not have the pondermotive kick that the "inside" drift does.
+ 
+ function sagan_cavity_outside_drift!(i, coords::Coords, 
+-                        val_rad_damping_on, val_rad_fluctuations_on, 
++                        val_rad_damping_on, rad_fluct_backend,
+                         ::Val{has_mult}, ::Val{has_sol}, m_order, Kn, Ks, 
+                         q, a, mass, P0c, L) where {has_mult, has_sol}
+   beta0 = P0c / sqrt(P0c^2 + mass^2)
+@@ -184,7 +184,7 @@ function sagan_cavity_outside_drift!(i, coords::Coords,
+ 
+   # 1/2 Multipole kick
+   if has_mult
+-    multipole_kick_with_rad!(i, coords, val_rad_damping_on, val_rad_fluctuations_on, 
++    multipole_kick_with_rad!(i, coords, val_rad_damping_on, rad_fluct_backend,
+                                   q, m_order, Kn, Ks, a, mass, P0c, beta0, L/2)
+   end
+ 
+@@ -197,7 +197,7 @@ function sagan_cavity_outside_drift!(i, coords::Coords,
+ 
+   # 1/2 Multipole kick
+   if has_mult
+-    multipole_kick_with_rad!(i, coords, val_rad_damping_on, val_rad_fluctuations_on, 
++    multipole_kick_with_rad!(i, coords, val_rad_damping_on, rad_fluct_backend,
+                                   q, m_order, Kn, Ks, a, mass, P0c, beta0, L/2)
+   end
+ end
+@@ -317,23 +317,27 @@ end
+ #---------------------------------------------------------------------------------------------------
+ 
+ 
++# rad_fluct_backend: the backend of the random numbers of the radiation fluctuations, or nothing
++# without them (s = 0: the multipole method of stochastic_radiation! does not use it)
+ function multipole_kick_with_rad!(i, coords::Coords, 
+-                  ::Val{rad_damping_on}, ::Val{rad_fluctuations_on}, 
+-                  q, m_order, Kn, Ks, a, mass, P0c, beta0, L) where {rad_damping_on, rad_fluctuations_on}
++                  ::Val{rad_damping_on}, rad_fluct_backend,
++                  q, m_order, Kn, Ks, a, mass, P0c, beta0, L) where {rad_damping_on}
+   L2 = L / 2
+   if rad_damping_on
+     deterministic_radiation_multipole!(i, coords, q, mass, P0c/beta0, 0, m_order, Kn, Ks, L2)
+   end
+ 
+-  if rad_fluctuations_on
++  if !isnothing(rad_fluct_backend)
+     E0 = sqrt(P0c^2 + mass^2)
+-    stochastic_radiation!(i, coords, q, mass, E0, 0, nothing, nothing, m_order, Kn, Ks, L2)
++    stochastic_radiation!(i, coords, 0, rad_fluct_backend, q, mass, E0, 0, nothing, nothing,
++                          m_order, Kn, Ks, L2)
+   end
+ 
+   multipole_and_spin_kick!(i, coords, m_order, Kn,  Ks, a, mass/P0c, L)
+ 
+-  if rad_fluctuations_on
+-    stochastic_radiation!(i, coords, q, mass, E0, 0, nothing, nothing, m_order, Kn, Ks, L2)
++  if !isnothing(rad_fluct_backend)
++    stochastic_radiation!(i, coords, 0, rad_fluct_backend, q, mass, E0, 0, nothing, nothing,
++                          m_order, Kn, Ks, L2)
+   end
+ 
+   if rad_damping_on
+diff --git a/test/BeamlinesExt/beamlines_stochastic_test.jl b/test/BeamlinesExt/beamlines_stochastic_test.jl
+index d937f7f..1f8c365 100644
+--- a/test/BeamlinesExt/beamlines_stochastic_test.jl
++++ b/test/BeamlinesExt/beamlines_stochastic_test.jl
+@@ -103,3 +103,116 @@ using Random
+   E = 1e7
+   @test track_seeded((En0 = E*cos(tilt), Es0 = -E*sin(tilt)), v0) ≈ rot(track_seeded((En0 = E,), rot(v0, tilt)), -tilt) atol=1e-14
+ end
++
++# The textbook quantum excitation (Sands): per length, the variance of the relative energy kicks
++# grows by 55/(24√3) r_e ħc/(mc²) γ^5 |g|^3, with |g| = c|B|/P. Integrated over an element at a
++# fixed reference energy, it is the variance of pz after one pass of particles that start on the
++# axis (fluctuations only; an accelerating cavity: see below). For N particles the relative
++# statistical error of a variance is sqrt(2/N); the tolerances are 5 times that
++@testset "Stochastic radiation: SaganCavity" begin
++  e = Species("electron")
++  mc2 = massof(e)
++  C_q = 55/(24*sqrt(3))*R_ELECTRON*H_BAR*C_LIGHT/mc2
++  sample_var(x) = (m = sum(x)/length(x); sum(abs2, x .- m)/(length(x) - 1))
++  N = 40_000
++  Bn0 = 0.05
++  L = 2.0
++  E0 = 1e9
++  P(E) = sqrt(E^2 - mc2^2)
++  # Without acceleration: 4 cells in Float64 and Float32, with spin, a positron Bunch on the
++  # electron line (the fixed field Bn0 bends it the other way with the same |g|), one kick in the
++  # center (n_cells = 0), no active length (L_active = 0). Accelerating on crest by
++  # dE_ref = voltage with 4 cells. SaganCavity needs a voltage: 1 V without acceleration (a kick
++  # of at most 1 eV, below the rounding of pz in Float32 and at most 1e-9 in Float64), and the
++  # reference before the cavity (a Branch)
++  cavity(dE; kw...) = Branch([Marker(E_ref = E0, species_ref = e),
++                              RFCavity(; dE_ref = dE, kw...)]).beamlines[2].line[1]
++  cases = ((0.0, Float64, SaganCavity(n_cells = 4), e, false),
++           (0.0, Float32, SaganCavity(n_cells = 4), e, false),
++           (0.0, Float64, SaganCavity(n_cells = 4), e, true),
++           (0.0, Float64, SaganCavity(n_cells = 4), Species("positron"), false),
++           (0.0, Float64, SaganCavity(n_cells = 0), e, false),
++           (0.0, Float64, SaganCavity(n_cells = 4, L_active = 0.0), e, false),
++           (2e8, Float64, SaganCavity(n_cells = 4), e, false))
++  for (dE, T, tm, sp, spin) in cases
++    kw = (L = L, voltage = max(dE, 1.0), rf_frequency = 1e9, Bn0 = Bn0, rad_fluctuations = true,
++          tracking_method = tm)
++    ele = cavity(dE; kw...)
++    q = spin ? repeat(T[1 0 0 0], N) : nothing
++    b = Bunch(zeros(T, N, 6), q; species = sp,
++              p_over_q_ref = (sp == e ? 1 : -1)*Beamlines.E_to_R(e, ele.E_ref - ele.dE_ref))
++    Random.seed!(2)
++    track!(b, ele; notify = false)
++    @test all(==(STATE_ALIVE), b.coords.state)
++    spin && @test all(x -> isapprox(x, 1; rtol = 1e-6), sum(abs2, b.coords.q; dims = 2))
++    # The kicks of the 4 cells are relative to the reference of each, E_k = E0 + dE(k - 1/2)/4
++    # (the field Bn0 is fixed: |g| = c Bn0/P_k), and the reference shifts that follow rescale them
++    # by P_k/P1 to the exit reference P1 (without acceleration all cells are the same)
++    expected = sum(1:4) do k
++      E = E0 + dE*(k - 1/2)/4
++      C_q*(E/mc2)^5*(C_LIGHT*Bn0/P(E))^3*L/4*(P(E)/P(E0 + dE))^2
++    end
++    @test sample_var(Float64.(b.coords.v[:, 6])) ≈ expected rtol = 5*sqrt(2/N)
++  end
++
++  # A thin cavity (L = 0) has no radiation: it runs with the fluctuations on
++  ele = cavity(0.0; L = 0.0, voltage = 1e6, rf_frequency = 1e9, Kn1L = 0.01,
++               rad_fluctuations = true, tracking_method = SaganCavity())
++  b = Bunch(fill(1e-3, 10, 6); species = e, p_over_q_ref = Beamlines.E_to_R(e, E0))
++  track!(b, ele; notify = false)
++  @test all(==(STATE_ALIVE), b.coords.state) && all(isfinite, b.coords.v)
++
++  # TPS coordinates get no fluctuations, as with the other tracking methods
++  bs = map((true, false)) do fluct
++    ele = cavity(0.0; L = L, voltage = 1.0, rf_frequency = 1e9, Bn0 = Bn0,
++                 rad_fluctuations = fluct, tracking_method = SaganCavity(n_cells = 4))
++    b = Bunch(vars(D1); species = e, p_over_q_ref = Beamlines.E_to_R(e, E0))
++    track!(b, ele; notify = false)
++    b
++  end
++  @test norm(normTPS.(bs[1].coords.v - bs[2].coords.v)) == 0
++end
++
++# Radiation in Float32 (before the fix mc2^7 and E_ref^5 overflowed: the fluctuations were NaN and
++# every particle was lost; mc2^4 was subnormal for protons: their damping 13% off at 1 TeV, NaN at
++# 7.5 TeV where E_ref^3 overflowed)
++@testset "Radiation in Float32" begin
++  # Fluctuations of electrons in a bend: the variance of the quantum excitation (see above) in
++  # both precisions, which agree with each other within statistics
++  e = Species("electron")
++  mc2 = massof(e)
++  C_q = 55/(24*sqrt(3))*R_ELECTRON*H_BAR*C_LIGHT/mc2
++  sample_var(x) = (m = sum(x)/length(x); sum(abs2, x .- m)/(length(x) - 1))
++  N = 40_000
++  g = 0.01
++  L = 2.0
++  for E in (1e9, 18e9)
++    var_pz = map((Float64, Float32)) do T
++      line = Beamline([SBend(L = L, g = g, tracking_method = BendKick(), n_steps = 2,
++                             rad_fluctuations = true)]; species_ref = e, E_ref = E)
++      b = Bunch(zeros(T, N, 6); species = e, p_over_q_ref = line.p_over_q_ref)
++      Random.seed!(3)
++      track!(b, line)
++      @test all(==(STATE_ALIVE), b.coords.state)
++      sample_var(Float64.(b.coords.v[:, 6]))
++    end
++    @test var_pz[1] ≈ C_q*(E/mc2)^5*g^3*L rtol = 5*sqrt(2/N)
++    @test var_pz[2] ≈ C_q*(E/mc2)^5*g^3*L rtol = 5*sqrt(2/N)
++    @test var_pz[2] ≈ var_pz[1] rtol = 5*sqrt(4/N)
++  end
++
++  # Damping of protons: the energy loss of the Larmor formula, -(2/3) r_p γ^3 g^2 L in pz (β = 1),
++  # and Float32 agrees with Float64 to its rounding
++  p = Species("proton")
++  for E in (1e12, 7.5e12)
++    pz = map((Float64, Float32)) do T
++      line = Beamline([SBend(L = L, g = g, tracking_method = BendKick(), rad_damping = true)];
++                      species_ref = p, E_ref = E)
++      b = Bunch(zeros(T, 1, 6); species = p, p_over_q_ref = line.p_over_q_ref)
++      track!(b, line)
++      Float64(b.coords.v[1, 6])
++    end
++    @test pz[1] ≈ -2/3*R_PROTON*(E/massof(p))^3*g^2*L rtol = 1e-4
++    @test pz[2] ≈ pz[1] rtol = 1e-5
++  end
++end
+diff --git a/test/sagan_cavity_tracking_test.jl b/test/sagan_cavity_tracking_test.jl
+index 68eca24..ba85029 100644
+--- a/test/sagan_cavity_tracking_test.jl
++++ b/test/sagan_cavity_tracking_test.jl
+@@ -58,21 +58,21 @@ a = 0.1
+ #
+ 
+ @testset "SaganCavityKernel" begin
+-  args = (Val{true}(), Val{false}(), mass, q, P0c, dE, t_ref, Val{true}(), order, Bn, Bs, a, q*voltage, rf_omega, t_phi0)
++  args = (Val{true}(), nothing, mass, q, P0c, dE, t_ref, Val{true}(), order, Bn, Bs, a, q*voltage, rf_omega, t_phi0)
+   bunch = Bunch(copy(vb1), deepcopy(quat1))
+   BT.launch!(bunch.coords, make_kernel_call(BT.sagan_cavity_zero_L!, args))
+   @test bunch.coords.v ≈ out1
+   @test bunch.coords.q ≈ qout1
+   test_matrix(m1out, make_kernel_call(BT.sagan_cavity_zero_L!, args), printit = printit)
+ 
+-  args = (Val{true}(), Val{false}(), mass, q, P0c, dE, t_ref, Val{true}(), Val{true}(), order, Bn, Bs, a, q*voltage, rf_omega, t_phi0, L)
++  args = (Val{true}(), nothing, mass, q, P0c, dE, t_ref, Val{true}(), Val{true}(), order, Bn, Bs, a, q*voltage, rf_omega, t_phi0, L)
+   bunch = Bunch(copy(vb1), deepcopy(quat1))
+   BT.launch!(bunch.coords, make_kernel_call(BT.sagan_cavity_zero_L_active!, args))
+   @test bunch.coords.v ≈ out2
+   @test bunch.coords.q ≈ qout2
+   test_matrix(m2out, make_kernel_call(BT.sagan_cavity_zero_L_active!, args))
+ 
+-  args = (Val{true}(), Val{false}(), Val{false}(), mass, q, P0c, dE, t_ref, 2.0, Val{true}(), Val{true}(), order, Bn, Bs, a, q*gradient, rf_omega, t_phi0, L_active, L)
++  args = (Val{true}(), nothing, Val{false}(), mass, q, P0c, dE, t_ref, 2.0, Val{true}(), Val{true}(), order, Bn, Bs, a, q*gradient, rf_omega, t_phi0, L_active, L)
+   bunch = Bunch(copy(vb1), deepcopy(quat1))
+   BT.launch!(bunch.coords, make_kernel_call(BT.sagan_cavity_thick!, args))
+   if printit; println(bunch.coords.v); end
