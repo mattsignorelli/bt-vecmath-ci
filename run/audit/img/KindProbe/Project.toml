@@ -1,0 +1,9 @@
+name = "KindProbe"
+uuid = "5d1c3e6a-8f0b-4c2a-9e17-3b6f2a9d4c81"
+version = "0.1.0"
+
+[deps]
+BeamTracking = "8ef5c10a-4ca3-437f-8af5-b84d8af36df0"
+Beamlines = "5bb90b03-0719-46b8-8ce4-1ef3afd3cd4b"
+PrecompileTools = "aea7be01-6a6a-4083-8856-8a6e6704d82a"
+Random = "9a3f8284-a2c9-5f02-9a11-845980a1fd5c"
