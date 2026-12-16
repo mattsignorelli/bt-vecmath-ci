@@ -1,7 +1,7 @@
-# bt-vecmath-ci (temporary)
+# bt-vecmath-ci
 
-Scratch CI runs for BeamTracking vector math on GitHub-hosted runners. Not a package; deleted
-when the work is merged.
+Scratch CI runs for BeamTracking (vector math and other changes) on GitHub-hosted runners. Not a
+package. Kept as a standing CI channel: old run branches are pruned, the repository is not deleted.
 
 - `trees/bt-r6/`: BeamTracking (bmad-sim/BeamTracking.jl main 44385db) with the candidate
   `src/utils/vecmath.jl` (VecMath, md5 4a0baefe5142119a9afeb7e42976c933) replacing SIMDMathFunctions.
