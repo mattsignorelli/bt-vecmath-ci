@@ -1,0 +1,13 @@
+# timed cells: name|T N spin n_turns (fixed n_turns, ~20 ms per track! on a runner, Julia 1; their
+# alive counts checked on runners for main and r6 at these turns)
+sagan_zeroL|F64 1000 false NT
+time sin cos exp|F64 1000 false NT
+time sin cos exp|F32 1000 false NT
+bend BK he cylF e05|F32 1000 false NT
+bend Exact he e05|F64 4 false NT
+bend BK he cylF e05|F64 4 false NT
+implicit potential|F64 4 false NT
+drift|F64 4 false NT
+quad MK strong ampS|F32 1000 true NT
+esr|F64 1000 false NT
+esr|F32 1000 false NT
