@@ -1,0 +1,106 @@
+name: run
+# Runs run/job.sh of a run branch (run/<worker>-<n>) on the runners and Julia versions of
+# run/matrix.json ({"runner": [...], "julia": [...], "timeout": minutes}). On push to run/**, or
+# by hand: gh workflow run run.yml --ref <branch> [-f script=ci/x.sh -f runners=a,b -f julia=lts,1]
+on:
+  push:
+    branches: ['run/**']
+  workflow_dispatch:
+    inputs:
+      script: {description: 'script (default run/job.sh)', required: false, default: ''}
+      runners: {description: 'comma-separated runner labels (default from run/matrix.json)', required: false, default: ''}
+      julia: {description: 'comma-separated Julia versions (default from run/matrix.json)', required: false, default: ''}
+      save_cache: {description: 'save the depot cache (always on the default branch)', required: false, default: 'false'}
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  setup:
+    runs-on: ubuntu-latest
+    outputs:
+      runner: ${{ steps.m.outputs.runner }}
+      julia: ${{ steps.m.outputs.julia }}
+      timeout: ${{ steps.m.outputs.timeout }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: m
+        shell: bash
+        env:
+          IN_RUNNERS: ${{ inputs.runners }}
+          IN_JULIA: ${{ inputs.julia }}
+        run: |
+          f=run/matrix.json; [ -f "$f" ] || { echo '{}' > /tmp/m.json; f=/tmp/m.json; }
+          tojson() { python3 -c 'import json,sys; print(json.dumps([s.strip() for s in sys.argv[1].split(",") if s.strip()]))' "$1"; }
+          if [ -n "$IN_RUNNERS" ]; then r=$(tojson "$IN_RUNNERS"); else r=$(jq -c '.runner // ["ubuntu-latest"]' $f); fi
+          if [ -n "$IN_JULIA" ]; then j=$(tojson "$IN_JULIA"); else j=$(jq -c '.julia // ["lts"]' $f); fi
+          t=$(jq -r '.timeout // 360' $f)
+          echo "runner=$r" >> $GITHUB_OUTPUT; echo "julia=$j" >> $GITHUB_OUTPUT; echo "timeout=$t" >> $GITHUB_OUTPUT
+          echo "runner=$r julia=$j timeout=$t"
+
+  run:
+    needs: setup
+    name: ${{ matrix.runner }} julia ${{ matrix.julia }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: ${{ fromJSON(needs.setup.outputs.timeout) }}
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: ${{ fromJSON(needs.setup.outputs.runner) }}
+        julia: ${{ fromJSON(needs.setup.outputs.julia) }}
+    defaults:
+      run:
+        shell: bash
+    env:
+      JULIA_PKG_PRECOMPILE_AUTO: '0'
+      JULIA_PKG_GC_AUTO: '0'
+      JULIA_PKG_SERVER_REGISTRY_PREFERENCE: eager
+      RUNNER_LABEL: ${{ matrix.runner }}
+      JULIA_LABEL: ${{ matrix.julia }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: CPU
+        run: |
+          mkdir -p results; bash ci/cpuinfo.sh | tee results/cpu.txt
+      - id: julia
+        uses: julia-actions/setup-julia@v2
+        with:
+          version: ${{ matrix.julia }}
+      - name: Julia info
+        run: |
+          julia -e 'using InteractiveUtils; versioninfo(); println("sysimage CPU target: ", Base.unsafe_string(Base.JLOptions().cpu_target)); println("host CPU name: ", Sys.CPU_NAME)' | tee results/julia.txt
+          d=$(pwd); command -v cygpath >/dev/null && d=$(cygpath -m "$d")
+          echo "RESULTS=$d/results" >> $GITHUB_ENV; echo "CI_ROOT=$d" >> $GITHUB_ENV
+      - name: Restore depot
+        id: cache
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/.julia
+          key: depot-${{ runner.os }}-${{ runner.arch }}-${{ steps.julia.outputs.julia-version }}-${{ github.ref_name }}-${{ github.run_id }}
+          restore-keys: |
+            depot-${{ runner.os }}-${{ runner.arch }}-${{ steps.julia.outputs.julia-version }}-${{ github.ref_name }}-
+            depot-${{ runner.os }}-${{ runner.arch }}-${{ steps.julia.outputs.julia-version }}-${{ github.event.repository.default_branch }}-
+      - name: Job
+        env:
+          IN_SCRIPT: ${{ inputs.script }}
+        run: |
+          echo "cache restored from: ${{ steps.cache.outputs.cache-matched-key }}" | tee results/cache.txt
+          s=${IN_SCRIPT:-run/job.sh}
+          start=$(date +%s); set +e
+          bash "$s" 2>&1 | tee results/job.log; rc=${PIPESTATUS[0]}
+          echo "job wall time $(( $(date +%s) - start )) s, exit $rc" | tee -a results/job.log
+          exit $rc
+      - name: Upload results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: results-${{ matrix.runner }}-julia-${{ matrix.julia }}
+          path: results
+          if-no-files-found: warn
+      - name: Save depot
+        if: ${{ !cancelled() && (github.ref_name == github.event.repository.default_branch || inputs.save_cache == 'true' || hashFiles('run/save_cache') != '') }}
+        uses: actions/cache/save@v4
+        with:
+          path: ~/.julia
+          key: depot-${{ runner.os }}-${{ runner.arch }}-${{ steps.julia.outputs.julia-version }}-${{ github.ref_name }}-${{ github.run_id }}

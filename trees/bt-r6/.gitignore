@@ -1,0 +1,6 @@
+/docs/build/
+Manifest.toml
+
+*~
+*.swp
+.DS_Store
