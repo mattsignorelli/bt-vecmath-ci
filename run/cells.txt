@@ -1,0 +1,15 @@
+# timed cells: name|T N spin n_turns. n_turns fixed: the calibration (tk.jl calib, ~20 ms per
+# track!, main) on an EPYC 7763 (Zen 3) runner, Julia lts, run 49936432720, to 2 digits; ESR: 1
+# turn (~120 ms F64, ~50 ms F32). All particles alive after 3x the calibrated n_turns of both
+# runners (lts EPYC 7763, Julia 1 Xeon 8573C), main and r6: these n_turns are below that bound.
+sagan_zeroL|F64 1000 false 1400
+time sin cos exp|F64 1000 false 80
+time sin cos exp|F32 1000 false 200
+bend BK he cylF e05|F32 1000 false 560
+bend Exact he e05|F64 4 false 31000
+bend BK he cylF e05|F64 4 false 31000
+implicit potential|F64 4 false 790
+drift|F64 4 false 180000
+quad MK strong ampS|F32 1000 true 74
+esr|F64 1000 false 1
+esr|F32 1000 false 1
