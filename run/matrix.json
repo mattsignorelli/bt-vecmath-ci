@@ -1,0 +1,1 @@
+{"runner": ["windows-latest"], "julia": ["1"], "timeout": 60}
